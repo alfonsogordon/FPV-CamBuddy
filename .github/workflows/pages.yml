@@ -5,7 +5,7 @@ on:
   workflow_run:
     workflows: [Validate FPV CamBuddy]
     types: [completed]
-    branches: [integration/v1.0.3-rc2]
+    branches: [integration/v1.0.3-rc2, test/hero5-session-ble]
   workflow_dispatch:
 permissions:
   contents: read
@@ -175,6 +175,67 @@ jobs:
               for part in ('bootloader','partitions','firmware'):
                   assert (dest/'firmware'/version/(part+'-'+board+'.bin')).stat().st_size>100
           assert (dest/'config.html').stat().st_size>100
+          PY
+      # Optional test build: a failure must not block stable Pages deployments.
+      - name: Check out isolated HERO5 Session test
+        id: session5_checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: test/hero5-session-ble
+          path: session5src
+      - name: Build and stage HERO5 Session diagnostic flasher
+        if: steps.session5_checkout.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -eu
+          cd session5src
+          sed -i 's/^platform = espressif32$/platform = espressif32@6.9.0/' platformio.ini
+          pio run -e esp32c3supermini -e esp32dev
+          sha=$(git rev-parse HEAD)
+          version="session5-${sha:0:8}"
+          cd ..
+          dest="$(mktemp -d)"
+          mkdir -p "$dest/firmware/$version"
+          cp session5src/web/session5-flash.html "$dest/flash.html"
+          for board in esp32c3supermini esp32dev; do
+            for part in bootloader partitions firmware; do
+              src="session5src/.pio/build/$board/$part.bin"
+              test -s "$src"
+              cp "$src" "$dest/firmware/$version/$part-$board.bin"
+            done
+          done
+          DEST="$dest" VERSION="$version" SHA="$sha" python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ['DEST'])
+          sha=os.environ['SHA']
+          entry=dict(tag_name=os.environ['VERSION'],display_name='HERO5 Session diagnostic A1 ('+sha[:8]+')',sha=sha,published_at='GitHub Pages deployment',html_url='https://github.com/alfonsogordon/FPV-CamBuddy/tree/'+sha,is_candidate=True)
+          (root/'firmware/versions.json').write_text(json.dumps([entry],indent=2))
+          assert (root/'flash.html').stat().st_size > 100
+          for board in ('esp32dev','esp32c3supermini'):
+              for part in ('bootloader','partitions','firmware'):
+                  assert (root/'firmware'/entry['tag_name']/(part+'-'+board+'.bin')).stat().st_size > 100
+          PY
+          mkdir -p stable/web/dev
+          mv "$dest" stable/web/dev/session5
+          cp -R "stable/web/dev/session5/firmware/$version" stable/web/dev/firmware/
+          VERSION="$version" python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path('stable/web/dev')
+          index=root/'firmware/versions.json'
+          entries=json.loads(index.read_text())
+          test=json.loads((root/'session5/firmware/versions.json').read_text())[0]
+          entries.append(test)
+          flash=root/'flash.html'
+          html=flash.read_text()
+          old="document.getElementById('releaseLink').href=r.html_url;applyManifest()"
+          new="document.getElementById('releaseLink').href=r.html_url;document.querySelectorAll('a[href=\"config.html\"],a[data-config-link]').forEach(a=>{a.dataset.configLink='1';a.href=currentVersion.startsWith('session5-')?'../config.html':'config.html'});if(currentVersion.startsWith('session5-'))relDateEl.textContent+=' · Bench only; back up settings; other GoPros off; turn off Wake Guard if blocked';applyManifest()"
+          assert old in html, 'Development flasher selection handler changed'
+          html=html.replace(old,new)
+          flash.write_text(html)
+          index.write_text(json.dumps(entries,indent=2))
           PY
       - name: Validate staged flasher versions and firmware files
         run: |
