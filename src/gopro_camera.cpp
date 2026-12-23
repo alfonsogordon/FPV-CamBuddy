@@ -14,14 +14,13 @@ void GoProCamera::begin() {
     _instance = this;
     BLEDevice::init("ESP32-GP-Bridge");
     BLEDevice::setPower(_lowPowerMode ? ESP_PWR_LVL_N12 : ESP_PWR_LVL_P9);
-    BLEDevice::setMTU(500);
+    BLEDevice::setMTU(23);
+    DBG_SERIAL.println("[SESSION5] Legacy BLE diagnostic A1 — use only with HERO5 Session on bench");
 
-    // MAX2 rejects Open GoPro commands on an unsecured link; request Secure
-    // Connections + bonding with no-input/no-output pairing and let the BLE
-    // stack negotiate encryption as part of the GATT connection.
+    // Diagnostic only: request legacy Just Works bonding, not SC-only.
     BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
     static BLESecurity security;
-    security.setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+    security.setAuthenticationMode(ESP_LE_AUTH_BOND); // legacy Just Works bonding
     security.setCapability(ESP_IO_CAP_NONE);
     security.setKeySize(16);
     security.setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
@@ -31,6 +30,12 @@ void GoProCamera::begin() {
 }
 
 void GoProCamera::update() {
+    // This test branch deliberately does not depend on modern preset/registration ACKs.
+    if (_bleConnected && millis() - (_gpConnected ? _sessionLastVerifiedMs : _sessionConnectedMs) >= 8000) {
+        DBG_SERIAL.println("[SESSION5] No verified recording status after 8s; reconnecting");
+        if (_client) _client->disconnect();
+        return;
+    }
     // Deferred BLE writes from notify callbacks (calling writeValue() inside a
     // BLE notify callback crashes the stack).
     if (_pendingHwInfo && _bleConnected) {
@@ -51,18 +56,13 @@ void GoProCamera::update() {
         return;
     }
 
-    // Some GoPros (confirmed on HERO11 Black Mini) do not push a Primary
-    // Storage notification when the SD card is physically removed. Poll the
-    // relevant statuses while connected so media readiness and remaining time
-    // cannot remain stuck at their last-good values.
-    if (_gpConnected && _queryChar) {
+    // Poll legacy status instead of registering modern preset and status IDs.
+    if (_bleConnected && _queryChar) {
         const uint32_t now = millis();
-        // Open GoPro requires a periodic Keep Alive while a client owns the BLE
-        // session. This prevents Auto Power Down while we are already connected,
-        // but is never sent while scanning, so sleeping nearby GoPros remain asleep.
+        // Test whether read-only polling keeps the camera awake.
         if (now - _lastKeepAliveMs >= 10000) {
             _lastKeepAliveMs = now;
-            sendKeepAlive();
+            DBG_SERIAL.println("[SESSION5] Read-only status polling active; no LED keepalive writes");
         }
         if (now - _lastStatusPollMs >= 1000) {
             _lastStatusPollMs = now;
@@ -169,7 +169,8 @@ void GoProCamera::onResult(BLEAdvertisedDevice device) {
 
     // Primary: advertised service UUID 0xFEA6
     if (device.haveServiceUUID() &&
-        device.isAdvertisingService(BLEUUID((uint16_t)GP_SERVICE_UUID))) {
+        (device.isAdvertisingService(BLEUUID((uint16_t)GP_SERVICE_UUID)) ||
+         device.isAdvertisingService(BLEUUID((uint16_t)0xFEA5)))) {
         isGoPro = true;
     }
 
@@ -187,6 +188,11 @@ void GoProCamera::onResult(BLEAdvertisedDevice device) {
     }
 
     if (!isGoPro) return;
+    DBG_SERIAL.printf("[SESSION5] adv addrType=%u FEA5=%u FEA6=%u\n",
+        (unsigned)device.getAddressType(),
+        (unsigned)device.isAdvertisingService(BLEUUID((uint16_t)0xFEA5)),
+        (unsigned)device.isAdvertisingService(BLEUUID((uint16_t)GP_SERVICE_UUID)));
+    if (!mfr.empty()) bleDebugDump(DBG_SERIAL, "RX", "manufacturer", reinterpret_cast<const uint8_t*>(mfr.data()), mfr.size());
 
     std::string addr = device.getAddress().toString();
     std::string name = device.haveName() ? device.getName() : "GoPro";
@@ -233,7 +239,7 @@ void GoProCamera::onResult(BLEAdvertisedDevice device) {
         }
 
         if (!knownFamily) {
-            DBG_SERIAL.printf("[BLE] GoPro \"%s\" uses unknown manufacturer format — not auto-connecting\n",
+            DBG_SERIAL.printf("[SESSION5] GoPro \"%s\" unknown manufacturer format; temporarily disable Wake Guard in Config UI with other GoPros off to test\n",
                               name.c_str());
             return;
         }
@@ -296,14 +302,15 @@ bool GoProCamera::connectAndSetup() {
         return false;
     }
 
-    if (_client->setMTU(500))
-        DBG_SERIAL.printf("[BLE] MTU exchange OK (got %u)\n", _client->getMTU());
-    else
-        DBG_SERIAL.println("[BLE] MTU exchange failed — staying at 23");
+    DBG_SERIAL.println("[SESSION5] Using default ATT MTU (23)");
 
     BLERemoteService *svc = _client->getService(BLEUUID((uint16_t)GP_SERVICE_UUID));
     if (!svc) {
-        DBG_SERIAL.println("[BLE] GoPro service 0xFEA6 not found");
+        DBG_SERIAL.println("[SESSION5] FEA6 absent; trying FEA5");
+        svc = _client->getService(BLEUUID((uint16_t)0xFEA5));
+    }
+    if (!svc) {
+        DBG_SERIAL.println("[BLE] GoPro service FEA6/FEA5 not found");
         _client->disconnect();
         _targetFound   = false;
         _lastAttemptMs = millis();
@@ -379,8 +386,12 @@ bool GoProCamera::connectAndSetup() {
         return false;
     }
 
+    _legacyProtocol = true;
+    _camera = CameraData{};
+    _sessionConnectedMs = millis();
+    _lastStatusPollMs = _sessionConnectedMs;
     _bleConnected = true;
-    DBG_SERIAL.println("[BLE] GoPro BLE connected — querying hardware info");
+    DBG_SERIAL.println("[SESSION5] GATT connected — hardware info followed by read-only status queries");
 
     discoverBatteryService();
 
@@ -432,6 +443,8 @@ void GoProCamera::onDisconnect(BLEClient * /*c*/) {
     DBG_SERIAL.println("[BLE] GoPro disconnected — will rescan");
     _gpConnected   = false;
     _bleConnected  = false;
+    _pendingHwInfo = _pendingRegisterSettings = _pendingRegisterStatus = false;
+    _camera = CameraData{};
     _legacyProtocol = false;
     _cmdChar       = nullptr;
     _settingChar   = nullptr;
@@ -469,16 +482,16 @@ void GoProCamera::sendCmd(uint8_t cmd_id, const uint8_t *params, uint8_t param_l
     buf[1] = cmd_id;
     if (params && param_len > 0)
         memcpy(buf + 2, params, param_len);
-    if (_debugBle) bleDebugDump(DBG_SERIAL, "TX", "GP-0072", buf, 1 + msg_len);
-    _cmdChar->writeValue(buf, 1 + msg_len, false);
+    bleDebugDump(DBG_SERIAL, "TX", "GP-0072", buf, 1 + msg_len);
+    _cmdChar->writeValue(buf, 1 + msg_len, true);
 }
 
 void GoProCamera::sendHardwareInfoQuery() {
     if (!_cmdChar) return;
     // Packet: [0x01, 0x3C]  (header=1, cmd=GetHardwareInfo, no params)
     const uint8_t buf[] = {0x01, GP_CMD_GET_HARDWARE_INFO};
-    if (_debugBle) bleDebugDump(DBG_SERIAL, "TX", "GP-0072", buf, sizeof(buf));
-    _cmdChar->writeValue(const_cast<uint8_t *>(buf), sizeof(buf), false);
+    bleDebugDump(DBG_SERIAL, "TX", "GP-0072", buf, sizeof(buf));
+    _cmdChar->writeValue(const_cast<uint8_t *>(buf), sizeof(buf), true);
     DBG_SERIAL.println("[GP] Get hardware info sent");
 }
 
@@ -556,24 +569,11 @@ void GoProCamera::sendRegisterStatus() {
 // an SD card is physically removed. Querying remaining time/capacity at the
 // same time also prevents stale values from remaining in the OSD.
 void GoProCamera::sendStatusPoll() {
-    if (!_queryChar || _legacyProtocol) return;
-
-    const uint8_t ids[] = {
-        GP_STATUS_PRIMARY_STORAGE,
-        GP_STATUS_REMAINING_TIME,
-        GP_STATUS_SD_REMAINING,
-        GP_STATUS_CURRENT_PRESET,
-    };
-
-    const uint8_t payload_len = 1 + (uint8_t)sizeof(ids);
-    uint8_t buf[2 + sizeof(ids)];
-    buf[0] = payload_len & 0x1F;
-    buf[1] = GP_QUERY_GET_STATUS;
-    memcpy(buf + 2, ids, sizeof(ids));
-
-    if (_debugBle)
-        bleDebugDump(DBG_SERIAL, "TX", "GP-0076 STATUS POLL", buf, 1 + payload_len);
-    _queryChar->writeValue(buf, 1 + payload_len, false);
+    if (!_queryChar || !_bleConnected) return;
+    // Legacy documented Get Status Values request: all statuses, no ID filter.
+    uint8_t buf[] = {0x01, GP_QUERY_GET_STATUS};
+    bleDebugDump(DBG_SERIAL, "TX", "GP-0076 SESSION5 STATUS", buf, sizeof(buf));
+    _queryChar->writeValue(buf, sizeof(buf), true);
 }
 
 bool GoProCamera::queryProfiles() {
@@ -675,6 +675,7 @@ void GoProCamera::parsePresetStatusProto(const uint8_t *data,size_t len){
 // ─── Recording & mode commands ────────────────────────────────────────────────
 
 bool GoProCamera::startRecording() {
+    if (!_gpConnected || !_cmdChar || !_camera.has_recording) return false;
     // Shutter on: cmd=0x01, TLV=[len=1, val=1]
     const uint8_t p[] = {0x01, 0x01};
     sendCmd(GP_CMD_SET_SHUTTER, p, sizeof(p));
@@ -683,6 +684,7 @@ bool GoProCamera::startRecording() {
 }
 
 bool GoProCamera::stopRecording() {
+    if (!_gpConnected || !_cmdChar || !_camera.has_recording) return false;
     // Shutter off: cmd=0x01, TLV=[len=1, val=0]
     const uint8_t p[] = {0x01, 0x00};
     sendCmd(GP_CMD_SET_SHUTTER, p, sizeof(p));
@@ -691,7 +693,7 @@ bool GoProCamera::stopRecording() {
 }
 
 bool GoProCamera::triggerBurstSloMo() {
-    if (!_gpConnected) return false;
+    if (!_gpConnected || _legacyProtocol) return false;
     // Setting 239 (General Sub Mode) = 32 (Burst Slo-Mo). Requires Mission 1 Pro.
     sendSetting(GP_SETTING_GENERAL_SUB_MODE, GP_SUB_MODE_BURST_SLOMO);
     DBG_SERIAL.println("[GP] Sub-mode → Burst Slo-Mo sent");
@@ -699,7 +701,7 @@ bool GoProCamera::triggerBurstSloMo() {
 }
 
 bool GoProCamera::exitBurstSloMo() {
-    if (!_gpConnected) return false;
+    if (!_gpConnected || _legacyProtocol) return false;
     sendSetting(GP_SETTING_GENERAL_SUB_MODE, GP_SUB_MODE_STANDARD);
     DBG_SERIAL.println("[GP] Sub-mode → Standard sent");
     return true;
@@ -783,7 +785,7 @@ void GoProCamera::batteryNotifyCallback(BLERemoteCharacteristic * /*ch*/,
 // ─── Notification handling ────────────────────────────────────────────────────
 
 void GoProCamera::handleCmdNotification(uint8_t *data, size_t len) {
-    if (_debugBle) bleDebugDump(DBG_SERIAL, "RX", "GP-0073", data, len);
+    bleDebugDump(DBG_SERIAL, "RX", "GP-0073", data, len);
     if (_cmdRx.feed(data, len))
         handleCmdMessage(_cmdRx.buf, _cmdRx.expected);
 }
@@ -795,7 +797,7 @@ void GoProCamera::handleSettingNotification(uint8_t *data, size_t len) {
 }
 
 void GoProCamera::handleQueryNotification(uint8_t *data, size_t len) {
-    if (_debugBle) bleDebugDump(DBG_SERIAL, "RX", "GP-0077", data, len);
+    bleDebugDump(DBG_SERIAL, "RX", "GP-0077", data, len);
     if (_queryRx.feed(data, len))
         handleQueryMessage(_queryRx.buf, _queryRx.expected);
 }
@@ -808,11 +810,9 @@ void GoProCamera::handleCmdMessage(const uint8_t *msg, size_t len) {
 
     if (cmd_id == GP_CMD_GET_HARDWARE_INFO) {
         if (status == 0) {
-            DBG_SERIAL.println("[GP] Hardware info OK — registering for setting updates");
-            _pendingRegisterSettings = true;   // deferred write to avoid callback crash
+            DBG_SERIAL.println("[SESSION5] Hardware info OK — status polling will verify readiness");
         } else {
-            DBG_SERIAL.printf("[GP] Hardware info failed (status=0x%02X) — retrying\n", status);
-            _pendingHwInfo = true;
+            DBG_SERIAL.printf("[SESSION5] Hardware info failed (status=0x%02X); trying status anyway\n", status);
         }
     } else if (cmd_id == GP_CMD_SET_SHUTTER) {
         if (status == 0)
@@ -901,7 +901,7 @@ void GoProCamera::handleQueryMessage(const uint8_t *msg, size_t len) {
             return;
         }
         if (len > 2) {
-            parseStatusTlv(msg + 2, len - 2);
+            parseSessionStatus(msg + 2, len - 2);
             if (_camera.valid && _gpConnected && _cameraCb)
                 _cameraCb(_camera);
         }
@@ -923,6 +923,39 @@ void GoProCamera::handleQueryMessage(const uint8_t *msg, size_t len) {
 // Parse TLV triplets: [id(1), len(1), value(len)...]
 // Handles both status IDs and setting IDs — they share the same query channel
 // and do not collide with any of the IDs we register for.
+void GoProCamera::parseSessionStatus(const uint8_t *data, size_t len) {
+    // Full legacy status response has IDs overlapping modern setting IDs;
+    // only decode the explicitly documented legacy status fields.
+    bool recordingSeen = false;
+    for (size_t pos = 0; pos + 2 <= len;) {
+        uint8_t id = data[pos++], n = data[pos++];
+        if (pos + n > len) { DBG_SERIAL.println("[SESSION5] Truncated status TLV"); return; }
+        const uint8_t *v = data + pos;
+        pos += n;
+        if (id == 8 && n == 1 && v[0] <= 1) {
+            _camera.recording = v[0] != 0;
+            _camera.has_recording = true;
+            recordingSeen = true;
+        } else if (id == 13 && n == 4) {
+            _camera.record_time = (uint16_t)(((uint32_t)v[2] << 8) | v[3]);
+        } else if (id == 43 && n == 1) {
+            _camera.camera_mode = v[0] == 0 ? DJI_MODE_VIDEO : DJI_MODE_PHOTO;
+        } else if (id == 70 && n == 1 && v[0] <= 100) {
+            _camera.percent = v[0]; _camera.has_battery = true;
+        } else if ((id == 44 || id == 54) && n == 8) {
+            uint64_t kb = 0;
+            for (uint8_t i = 0; i < n; ++i) kb = (kb << 8) | v[i];
+            _camera.remain_cap_mb = (uint32_t)(kb / 1024);
+        }
+    }
+    if (recordingSeen) {
+        if (!_gpConnected) DBG_SERIAL.println("[SESSION5] Recording status verified — camera ready");
+        _gpConnected = _camera.valid = true;
+        _sessionLastVerifiedMs = millis();
+        DBG_SERIAL.printf("[SESSION5] Recording=%u time=%u\n", (unsigned)_camera.recording, (unsigned)_camera.record_time);
+    }
+}
+
 void GoProCamera::parseStatusTlv(const uint8_t *tlv, size_t len) {
     size_t pos = 0;
     bool   updated = false;

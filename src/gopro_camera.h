@@ -85,6 +85,7 @@ private:
     void handleCmdMessage(const uint8_t *msg, size_t len);
     void handleSettingMessage(const uint8_t *msg, size_t len);
     void handleQueryMessage(const uint8_t *msg, size_t len);
+    void parseSessionStatus(const uint8_t *data, size_t len);
     void parseStatusTlv(const uint8_t *tlv, size_t len);
     void handleBatteryNotification(uint8_t *data, size_t len);
 
@@ -113,6 +114,8 @@ private:
     uint32_t                 _activePresetId = 0;
     bool                     _scanning     = false;
     bool                     _legacyProtocol = false;  // HERO4/5-Session-era status IDs/mode command
+    uint32_t                 _sessionConnectedMs = 0;
+    uint32_t                 _sessionLastVerifiedMs = 0;
     uint32_t                 _lastAttemptMs = 0;
     uint32_t                 _lastStatusPollMs = 0;
     uint32_t                 _lastKeepAliveMs = 0;
